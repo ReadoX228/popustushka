@@ -136,7 +136,7 @@ async def sync_all_slash_commands() -> tuple[int, int]:
 
 
 async def resolve_working_endpoint_and_models() -> tuple[str, list[str], list[str]]:
-    """Находит рабочий BASE_URL и собирает диагностику по всем проверенным адресам."""
+    """Находит рабочий BASE_URL и собирает список всех доступных моделей."""
     global active_base_url, ai_client
     diagnostics = []
 
@@ -160,11 +160,12 @@ async def resolve_working_endpoint_and_models() -> tuple[str, list[str], list[st
 
 
 async def smart_chat_completion(messages_payload: list[dict], temperature: float) -> str:
-    """Отправляет запрос; при таймауте или 404/503 переключается на быстрый резерв."""
+    """Отправляет текстовый запрос; при таймауте или 404 автоматически перебирает живые модели."""
     global active_model, active_base_url, ai_client
 
+    # 1. Пробуем текущую активную модель (таймаут 40 сек)
     try:
-        fast_client = make_client(active_base_url, timeout_sec=60.0)
+        fast_client = make_client(active_base_url, timeout_sec=40.0)
         response = await fast_client.chat.completions.create(
             model=active_model,
             messages=messages_payload,
@@ -174,17 +175,31 @@ async def smart_chat_completion(messages_payload: list[dict], temperature: float
         return response.choices[0].message.content or ""
     except (NotFoundError, APIStatusError, APITimeoutError, asyncio.TimeoutError) as e:
         status = getattr(e, "status_code", "timeout")
-        print(f"[WARN] Основная модель {active_model} не ответила ({status}), пробуем logfare/auto...")
-        if isinstance(e, APIStatusError) and status not in (404, 429, 502, 503, 504):
+        print(f"[WARN] Модель {active_model} не ответила ({status}), ищем рабочий резерв...")
+        if isinstance(e, APIStatusError) and status not in (404, 429, 500, 502, 503, 504):
             raise
 
-    fallback_models = ["logfare/auto"]
-    if active_model != PREFERRED_MODEL:
-        fallback_models.append(PREFERRED_MODEL)
+    # 2. Запрашиваем свежий список моделей с Logfare и отбираем текстовые
+    _, available_models, _ = await resolve_working_endpoint_and_models()
+    image_keywords = ("flux", "sdxl", "phoenix", "dall", "midjourney", "imagen", "whisper", "tts")
+
+    candidates = ["logfare/auto"]
+    for kw in ("qwen", "deepseek", "kimi", "glm", "llama", "gemma", "mistral", "gpt"):
+        for m in available_models:
+            ml = m.lower()
+            if kw in ml and not any(ik in ml for ik in image_keywords) and m not in candidates:
+                candidates.append(m)
+
+    for m in available_models:
+        ml = m.lower()
+        if not any(ik in ml for ik in image_keywords) and m not in candidates:
+            candidates.append(m)
 
     last_err = None
     backup_client = make_client(active_base_url, timeout_sec=35.0)
-    for candidate_model in fallback_models:
+    for candidate_model in candidates[:5]:
+        if candidate_model == active_model:
+            continue
         try:
             response = await backup_client.chat.completions.create(
                 model=candidate_model,
@@ -192,9 +207,13 @@ async def smart_chat_completion(messages_payload: list[dict], temperature: float
                 temperature=temperature,
                 max_tokens=700,
             )
-            return response.choices[0].message.content or ""
+            content = response.choices[0].message.content or ""
+            if content:
+                print(f"[INFO] Текст успешно получен через резервную модель: {candidate_model}")
+                return content
         except Exception as e:
             last_err = e
+            print(f"[WARN] Резерв {candidate_model} не сработал: {e}")
             continue
 
     raise last_err or APITimeoutError(request=None)
@@ -211,7 +230,7 @@ async def translate_prompt_to_english(prompt: str, ref_count: int) -> str:
         else ""
     )
     sys_msg = (
-        "You are an expert prompt translator for FLUX.2 image generation. "
+        "You are an expert prompt translator for FLUX image generation. "
         "Translate the user's image prompt from Russian into clear, detailed, natural English "
         "preserving every object, style, action, and detail without censoring or lecturing."
         f"{ref_hint} Return ONLY the translated English prompt text, nothing else."
@@ -302,18 +321,147 @@ async def extract_image_from_api_json(data: dict) -> bytes | None:
     return None
 
 
-async def generate_flux2_image(
+async def resolve_candidate_image_models(preferred_model: str) -> list[str]:
+    """Возвращает список моделей для генерации картинок, сверяясь с живым /v1/models."""
+    _, available_models, _ = await resolve_working_endpoint_and_models()
+    candidates: list[str] = []
+
+    # Если точное имя есть в списке API — ставим первым
+    if preferred_model in available_models:
+        candidates.append(preferred_model)
+
+    # Ищем модели, похожие на запрошенную (например, black-forest-labs/flux-2-dev)
+    short_name = preferred_model.split("/")[-1].lower()
+    for m in available_models:
+        if short_name in m.lower() and m not in candidates:
+            candidates.append(m)
+
+    # Если preferred_model не найден в списке API, подбираем другие живые image-модели с Logfare
+    for kw in ("flux-2", "flux", "phoenix", "sdxl", "imagen", "dall"):
+        for m in available_models:
+            if kw in m.lower() and m not in candidates:
+                candidates.append(m)
+
+    # На случай если /v1/models недоступен — пробуем стандартный набор
+    if not candidates:
+        candidates = [preferred_model, "flux-2-klein-9b", "flux-2-klein-4b", "flux-1-schnell"]
+    elif preferred_model not in candidates:
+        candidates.insert(0, preferred_model)
+
+    return candidates[:4]
+
+
+async def try_single_image_model(
+    session: aiohttp.ClientSession,
+    image_model: str,
     prompt: str,
-    ref_attachments: list[discord.Attachment],
-    image_model: str = DEFAULT_IMAGE_MODEL,
-) -> bytes:
-    """Генерирует изображение через выбранную модель Flux с передачей промпта и Base64-референсов."""
+    raw_files: list[tuple[str, bytes, str]],
+    data_uris: list[str],
+) -> tuple[bytes | None, str]:
+    """Пробует сгенерировать картинку через конкретную модель на всех доступных эндпоинтах."""
     auth_headers = {
         **DEFAULT_HEADERS,
         "Authorization": f"Bearer {API_KEY}",
         "Content-Type": "application/json",
     }
+    last_error = f"Модель {image_model} не вернула изображение."
 
+    # 1. Если есть референсы — пробуем multipart /images/edits
+    if raw_files:
+        form = aiohttp.FormData()
+        form.add_field("model", image_model)
+        form.add_field("prompt", prompt)
+        for fname, fbytes, fmime in raw_files:
+            field_name = "image" if len(raw_files) == 1 else "image[]"
+            form.add_field(field_name, fbytes, filename=fname, content_type=fmime)
+
+        try:
+            async with session.post(
+                f"{active_base_url}/images/edits",
+                headers={**DEFAULT_HEADERS, "Authorization": f"Bearer {API_KEY}"},
+                data=form,
+            ) as resp:
+                if resp.status == 200:
+                    res_json = await resp.json()
+                    img_bytes = await extract_image_from_api_json(res_json)
+                    if img_bytes:
+                        print(f"[INFO] {image_model}: успешно через POST /images/edits")
+                        return img_bytes, ""
+                else:
+                    err_txt = await resp.text()
+                    last_error = f"/images/edits HTTP {resp.status}: {err_txt[:180]}"
+                    if resp.status == 404 and "not found" in err_txt.lower():
+                        return None, last_error
+        except Exception as e:
+            last_error = f"/images/edits exception: {e}"
+
+    # 2. JSON-запрос в /images/generations
+    gen_payload: dict = {
+        "model": image_model,
+        "prompt": prompt,
+        "n": 1,
+    }
+    if data_uris:
+        gen_payload["image"] = data_uris[0]
+        gen_payload["images"] = data_uris
+        gen_payload["image_urls"] = data_uris
+        gen_payload["reference_images"] = data_uris
+
+    try:
+        async with session.post(
+            f"{active_base_url}/images/generations",
+            headers=auth_headers,
+            json=gen_payload,
+        ) as resp:
+            if resp.status == 200:
+                res_json = await resp.json()
+                img_bytes = await extract_image_from_api_json(res_json)
+                if img_bytes:
+                    print(f"[INFO] {image_model}: успешно через POST /images/generations")
+                    return img_bytes, ""
+                last_error = f"API вернул 200 без картинки: {str(res_json)[:180]}"
+            else:
+                err_txt = await resp.text()
+                last_error = f"/images/generations HTTP {resp.status}: {err_txt[:180]}"
+                if resp.status == 404 and "not found" in err_txt.lower():
+                    return None, last_error
+    except Exception as e:
+        last_error = f"/images/generations exception: {e}"
+
+    # 3. Мультимодальный резерв через /chat/completions
+    if data_uris:
+        content_parts: list[dict] = [{"type": "text", "text": prompt}]
+        for uri in data_uris:
+            content_parts.append({"type": "image_url", "image_url": {"url": uri}})
+
+        chat_payload = {
+            "model": image_model,
+            "messages": [{"role": "user", "content": content_parts}],
+        }
+        try:
+            async with session.post(
+                f"{active_base_url}/chat/completions",
+                headers=auth_headers,
+                json=chat_payload,
+            ) as resp:
+                if resp.status == 200:
+                    res_json = await resp.json()
+                    img_bytes = await extract_image_from_api_json(res_json)
+                    if img_bytes:
+                        print(f"[INFO] {image_model}: успешно через POST /chat/completions")
+                        return img_bytes, ""
+        except Exception as e:
+            last_error = f"/chat/completions exception: {e}"
+
+    return None, last_error
+
+
+async def generate_flux2_image(
+    prompt: str,
+    ref_attachments: list[discord.Attachment],
+    image_model: str = DEFAULT_IMAGE_MODEL,
+) -> tuple[bytes, str]:
+    """Генерирует изображение; если запрошенная модель недоступна (404), переключается на живую модель с API."""
     data_uris: list[str] = []
     raw_files: list[tuple[str, bytes, str]] = []
     for idx, att in enumerate(ref_attachments, start=1):
@@ -324,96 +472,23 @@ async def generate_flux2_image(
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         data_uris.append(f"data:{mime};base64,{b64}")
 
-    timeout = aiohttp.ClientTimeout(total=120)
+    candidate_models = await resolve_candidate_image_models(image_model)
+    timeout = aiohttp.ClientTimeout(total=90)
     last_error = "Неизвестная ошибка при генерации."
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        # 1. Если есть референсы — сначала пробуем multipart /images/edits
-        if raw_files:
-            form = aiohttp.FormData()
-            form.add_field("model", image_model)
-            form.add_field("prompt", prompt)
-            for fname, fbytes, fmime in raw_files:
-                field_name = "image" if len(raw_files) == 1 else "image[]"
-                form.add_field(field_name, fbytes, filename=fname, content_type=fmime)
-
-            try:
-                async with session.post(
-                    f"{active_base_url}/images/edits",
-                    headers={**DEFAULT_HEADERS, "Authorization": f"Bearer {API_KEY}"},
-                    data=form,
-                ) as resp:
-                    if resp.status == 200:
-                        res_json = await resp.json()
-                        img_bytes = await extract_image_from_api_json(res_json)
-                        if img_bytes:
-                            print(f"[INFO] {image_model}: успешно через POST /images/edits (multipart, refs={len(raw_files)})")
-                            return img_bytes
-                    else:
-                        err_txt = await resp.text()
-                        last_error = f"/images/edits HTTP {resp.status}: {err_txt[:200]}"
-                        print(f"[WARN] {last_error}")
-            except Exception as e:
-                last_error = f"/images/edits exception: {e}"
-                print(f"[WARN] {last_error}")
-
-        # 2. JSON-запрос в /images/generations с передачей prompt и Base64-референсов
-        gen_payload: dict = {
-            "model": image_model,
-            "prompt": prompt,
-            "n": 1,
-        }
-        if data_uris:
-            gen_payload["image"] = data_uris[0]
-            gen_payload["images"] = data_uris
-            gen_payload["image_urls"] = data_uris
-            gen_payload["reference_images"] = data_uris
-
-        try:
-            async with session.post(
-                f"{active_base_url}/images/generations",
-                headers=auth_headers,
-                json=gen_payload,
-            ) as resp:
-                if resp.status == 200:
-                    res_json = await resp.json()
-                    img_bytes = await extract_image_from_api_json(res_json)
-                    if img_bytes:
-                        print(f"[INFO] {image_model}: успешно через POST /images/generations (JSON, refs={len(data_uris)})")
-                        return img_bytes
-                    last_error = f"API вернул 200, но картинка не найдена в ответе: {str(res_json)[:200]}"
-                else:
-                    err_txt = await resp.text()
-                    last_error = f"/images/generations HTTP {resp.status}: {err_txt[:200]}"
-                    print(f"[WARN] {last_error}")
-        except Exception as e:
-            last_error = f"/images/generations exception: {e}"
-            print(f"[WARN] {last_error}")
-
-        # 3. Мультимодальный резерв через /chat/completions
-        if data_uris:
-            content_parts: list[dict] = [{"type": "text", "text": prompt}]
-            for uri in data_uris:
-                content_parts.append({"type": "image_url", "image_url": {"url": uri}})
-
-            chat_payload = {
-                "model": image_model,
-                "messages": [{"role": "user", "content": content_parts}],
-            }
-            try:
-                async with session.post(
-                    f"{active_base_url}/chat/completions",
-                    headers=auth_headers,
-                    json=chat_payload,
-                ) as resp:
-                    if resp.status == 200:
-                        res_json = await resp.json()
-                        img_bytes = await extract_image_from_api_json(res_json)
-                        if img_bytes:
-                            print(f"[INFO] {image_model}: успешно через POST /chat/completions (multimodal, refs={len(data_uris)})")
-                            return img_bytes
-            except Exception as e:
-                print(f"[WARN] /chat/completions fallback exception: {e}")
+        for candidate in candidate_models:
+            img_bytes, err = await try_single_image_model(
+                session=session,
+                image_model=candidate,
+                prompt=prompt,
+                raw_files=raw_files,
+                data_uris=data_uris,
+            )
+            if img_bytes:
+                return img_bytes, candidate
+            last_error = err
+            print(f"[WARN] Модель {candidate} не сработала ({err}), пробуем следующую...")
 
     raise RuntimeError(last_error)
 
@@ -439,7 +514,7 @@ async def on_ready():
     for line in diag:
         print(line)
     if models:
-        print(f"[INFO] Доступные модели: {', '.join(models[:10])}")
+        print(f"[INFO] Доступные модели: {', '.join(models[:15])}")
 
     try:
         cmd_count, guild_count = await sync_all_slash_commands()
@@ -471,14 +546,14 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
 
 # ==================== СЛЕШ-КОМАНДА /flux2 ====================
 
-@bot.tree.command(name="flux2", description="Сгенерировать изображение через FLUX.2")
+@bot.tree.command(name="flux2", description="Сгенерировать изображение через FLUX")
 @app_commands.describe(
     prompt="Описание картинки (минимум 10 символов)",
     translate="Перевести промпт на английский перед генерацией (по умолчанию Да)",
     image1="Референс-изображение 1 (необязательно)",
     image2="Референс-изображение 2 (необязательно)",
     image3="Референс-изображение 3 (необязательно)",
-    model="Выбор модели FLUX (по умолчанию flux-2-dev)",
+    model="Выбор модели генерации (по умолчанию автоподбор / flux-2-dev)",
 )
 @app_commands.choices(
     translate=[
@@ -486,9 +561,10 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
         app_commands.Choice(name="Нет", value="no"),
     ],
     model=[
-        app_commands.Choice(name="flux-2-dev (Макс. качество и референсы)", value="flux-2-dev"),
+        app_commands.Choice(name="flux-2-dev (Автофолбэк на доступный Flux)", value="flux-2-dev"),
         app_commands.Choice(name="flux-2-klein-9b (Быстро + хорошее качество)", value="flux-2-klein-9b"),
         app_commands.Choice(name="flux-2-klein-4b (Максимально быстро)", value="flux-2-klein-4b"),
+        app_commands.Choice(name="flux-1-schnell (Быстрый Flux 1)", value="flux-1-schnell"),
     ],
 )
 async def flux2_command(
@@ -530,19 +606,19 @@ async def flux2_command(
             if should_translate
             else clean_prompt
         )
-        image_bytes = await generate_flux2_image(final_prompt, refs, image_model=selected_model)
-        file = discord.File(fp=io.BytesIO(image_bytes), filename="flux2_result.png")
+        image_bytes, used_model = await generate_flux2_image(final_prompt, refs, image_model=selected_model)
+        file = discord.File(fp=io.BytesIO(image_bytes), filename="flux_result.png")
 
         refs_info = f" | Референсов: {len(refs)}" if refs else ""
         short_orig = clean_prompt if len(clean_prompt) <= 220 else f"{clean_prompt[:217]}..."
-        caption = f"🎨 **Модель:** `{selected_model}`{refs_info}\n**Промпт:** `{short_orig}`"
+        caption = f"🎨 **Модель:** `{used_model}`{refs_info}\n**Промпт:** `{short_orig}`"
         if should_translate and final_prompt != clean_prompt:
             short_en = final_prompt if len(final_prompt) <= 220 else f"{final_prompt[:217]}..."
             caption += f"\n**EN-промпт:** `{short_en}`"
 
         await interaction.followup.send(content=caption, file=file)
     except (asyncio.TimeoutError, APITimeoutError):
-        await interaction.followup.send("⏳ Сервер генерации изображений не успел ответить по таймауту. Попробуй модель `flux-2-klein-9b` или повтори запрос.")
+        await interaction.followup.send("⏳ Сервер генерации изображений не успел ответить по таймауту. Попробуй позже.")
     except Exception as e:
         await interaction.followup.send(f"❌ Ошибка при генерации изображения: `{e}`")
 
@@ -566,17 +642,19 @@ async def sync_commands_cmd(ctx: commands.Context):
 @bot.command(name="debug")
 @is_admin_or_owner()
 async def debug_api(ctx: commands.Context):
-    """Проверяет доступность серверов API прямо с хостинга."""
+    """Проверяет доступность серверов API и выводит полный список моделей."""
     async with ctx.typing():
         url, models, diag = await resolve_working_endpoint_and_models()
-        models_preview = ", ".join(models[:8]) if models else "не получены"
+        models_preview = ", ".join(models) if models else "не получены"
+        if len(models_preview) > 1200:
+            models_preview = models_preview[:1197] + "..."
         report = (
             "**Диагностика API с сервера хостинга:**\n"
             + "\n".join(diag)
             + f"\n\n**Активный URL:** `{url}`\n"
             + f"**Текстовая модель:** `{active_model}`\n"
             + f"**Модель картинок:** `{DEFAULT_IMAGE_MODEL}`\n"
-            + f"**Найденные модели:** `{models_preview}`"
+            + f"**Все доступные модели:** `{models_preview}`"
         )
         await ctx.reply(report, mention_author=False)
 
@@ -589,7 +667,7 @@ async def show_commands(ctx: commands.Context):
         "**Общение и генерация (для всех):**\n"
         f"• **Упоминание ({bot.user.mention} текст)** или **Reply** на сообщение бота — пообщаться с нейросетью (`{PREFERRED_MODEL}`).\n"
         "• **Личные сообщения (ЛС)** — пиши любой текст напрямую без упоминаний.\n"
-        "• **`/flux2 prompt:<текст> [translate:Да/Нет] [image1..3] [model]`** — сгенерировать картинку через FLUX.2 (минимум 10 символов, до 3 референсов).\n"
+        "• **`/flux2 prompt:<текст> [translate:Да/Нет] [image1..3] [model]`** — сгенерировать картинку через FLUX (минимум 10 символов, до 3 референсов).\n"
         "• **`!commands`** — показать этот список команд.\n\n"
         "**Управление (только для создателя и админов):**\n"
         "• **`!clear`** — очистить память диалога бота в текущем канале.\n"
@@ -597,7 +675,7 @@ async def show_commands(ctx: commands.Context):
         "• **`!prompt <текст>`** — задать новый характер/промпт нейросети (сбрасывает историю).\n"
         "• **`!prompt reset`** — вернуть стандартный промпт по умолчанию.\n"
         "• **`!sync`** — принудительно обновить слеш-команды на сервере.\n"
-        "• **`!debug`** — проверить соединение с сервером нейросети."
+        "• **`!debug`** — проверить соединение с сервером нейросети и список моделей."
     )
     await ctx.reply(commands_text, mention_author=False)
 
