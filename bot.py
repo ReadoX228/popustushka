@@ -9,13 +9,18 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
-from openai import AsyncOpenAI, NotFoundError, APIStatusError, APITimeoutError
+from openai import AsyncOpenAI, APIStatusError, APITimeoutError
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
 DISCORD_TOKEN = (os.getenv("DISCORD_TOKEN") or "").strip()
 API_KEY = (os.getenv("API_KEY") or "").strip()
+
+CF_ACCOUNT_ID = (os.getenv("CF_ACCOUNT_ID") or "").strip()
+CF_API_TOKEN = (os.getenv("CF_API_TOKEN") or "").strip()
+
+CF_FLUX_SCHNELL_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 
 default_url_by_key = (
     "https://api.groq.com/openai/v1"
@@ -26,7 +31,7 @@ raw_env_url = (os.getenv("BASE_URL") or default_url_by_key).strip().strip("\"'")
 RAW_BASE_URL = re.split(r"[\]\(\s]", raw_env_url)[0].rstrip("/")
 
 PREFERRED_MODEL = (os.getenv("MODEL_NAME") or "qwen/qwen3.8-27b").strip().strip("\"'")
-DEFAULT_IMAGE_MODEL = (os.getenv("IMAGE_MODEL") or "flux-2-dev").strip().strip("\"'")
+DEFAULT_IMAGE_MODEL = CF_FLUX_SCHNELL_MODEL
 
 DEFAULT_SYSTEM_PROMPT = (
     "Ты играешь роль вымышленного персонажа в развлекательном Discord-чате: это циничный, "
@@ -172,10 +177,9 @@ async def resolve_working_endpoint_and_models() -> tuple[str, list[str], list[st
 
 
 async def smart_chat_completion(messages_payload: list[dict], temperature: float) -> str:
-    """Отправляет текстовый запрос в Groq; при ошибке/лимите переключается на другую живую модель из каталога."""
+    """Отправляет текстовый запрос; при ошибке/лимите переключается на другую живую модель из каталога."""
     global active_model, active_base_url, ai_client
 
-    # 1. Пробуем основную модель (qwen/qwen3.8-27b)
     try:
         fast_client = make_client(active_base_url, timeout_sec=25.0)
         response = await fast_client.chat.completions.create(
@@ -193,7 +197,6 @@ async def smart_chat_completion(messages_payload: list[dict], temperature: float
         if isinstance(e, APIStatusError) and status in (401, 403):
             raise
 
-    # 2. Запрашиваем актуальный список моделей с API и отсеиваем нетекстовые (whisper, tts, guard)
     _, available_models, _ = await resolve_working_endpoint_and_models()
     skip_keywords = ("whisper", "tts", "guard", "flux", "sdxl", "embed", "moderation")
 
@@ -273,160 +276,57 @@ async def translate_prompt_to_english(prompt: str, ref_count: int) -> str:
     return prompt
 
 
-async def download_image_bytes(url: str) -> bytes:
-    """Скачивает сгенерированное изображение по URL."""
-    async with aiohttp.ClientSession(headers=DEFAULT_HEADERS) as session:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
-            resp.raise_for_status()
-            return await resp.read()
-
-
-async def extract_image_from_api_json(data: dict) -> bytes | None:
-    """Извлекает байты изображения из JSON-ответа OpenAI/Flux/Chat форматов."""
-    items = data.get("data")
-    if isinstance(items, list) and items:
-        first = items[0]
-        if isinstance(first, dict):
-            if first.get("b64_json"):
-                return base64.b64decode(first["b64_json"])
-            if first.get("url"):
-                return await download_image_bytes(first["url"])
-
-    for key in ("b64_json", "image_base64", "base64"):
-        if isinstance(data.get(key), str) and data[key]:
-            b64_str = data[key].split(",")[-1]
-            return base64.b64decode(b64_str)
-
-    for key in ("url", "image_url", "image"):
-        val = data.get(key)
-        if isinstance(val, str) and val.startswith("http"):
-            return await download_image_bytes(val)
-
-    output = data.get("output")
-    if isinstance(output, list) and output and isinstance(output[0], str) and output[0].startswith("http"):
-        return await download_image_bytes(output[0])
-    if isinstance(output, str) and output.startswith("http"):
-        return await download_image_bytes(output)
-
-    choices = data.get("choices")
-    if isinstance(choices, list) and choices:
-        msg = choices[0].get("message", {})
-        images = msg.get("images")
-        if isinstance(images, list) and images:
-            img_obj = images[0]
-            if isinstance(img_obj, dict):
-                u = img_obj.get("image_url", {}).get("url") or img_obj.get("url")
-                if u:
-                    if u.startswith("data:image"):
-                        return base64.b64decode(u.split(",", 1)[1])
-                    if u.startswith("http"):
-                        return await download_image_bytes(u)
-
-        content = msg.get("content")
-        if isinstance(content, str):
-            data_uri_match = re.search(r"data:image/[a-zA-Z0-9+.-]+;base64,([A-Za-z0-9+/=]+)", content)
-            if data_uri_match:
-                return base64.b64decode(data_uri_match.group(1))
-            url_match = re.search(r"https?://[^\s\)\"']+\.(?:png|jpg|jpeg|webp)(?:\?[^\s\)\"']*)?", content, re.IGNORECASE)
-            if not url_match:
-                url_match = re.search(r"!\[.*?\]\((https?://[^\s\)]+)\)", content)
-            if url_match:
-                target_url = url_match.group(1) if url_match.lastindex else url_match.group(0)
-                return await download_image_bytes(target_url)
-
-    return None
-
-
-async def generate_flux2_image(
+async def generate_cloudflare_flux_schnell(
     prompt: str,
     ref_attachments: list[discord.Attachment],
-    image_model: str = DEFAULT_IMAGE_MODEL,
 ) -> tuple[bytes, str]:
-    """Генерирует изображение через настроенный IMAGE_BASE_URL (или основной BASE_URL)."""
-    img_base_url = (os.getenv("IMAGE_BASE_URL") or active_base_url).strip().rstrip("/")
-    img_api_key = (os.getenv("IMAGE_API_KEY") or API_KEY).strip()
-
-    if "groq.com" in img_base_url and not os.getenv("IMAGE_BASE_URL"):
+    """Генерирует изображение через Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell)."""
+    if not CF_ACCOUNT_ID or not CF_API_TOKEN:
         raise RuntimeError(
-            "Groq поддерживает только текстовые модели (картинок там нет). "
-            "Добавь IMAGE_BASE_URL и IMAGE_API_KEY в переменные окружения, когда выберешь провайдера для картинок."
+            "Не заданы CF_ACCOUNT_ID или CF_API_TOKEN в переменных окружения Bothost."
         )
 
-    auth_headers = {
-        **DEFAULT_HEADERS,
-        "Authorization": f"Bearer {img_api_key}",
+    final_prompt = prompt[:2048]
+    if ref_attachments:
+        final_prompt = (
+            f"{final_prompt}, inspired by {len(ref_attachments)} attached reference image(s)"
+        )[:2048]
+
+    endpoint = (
+        f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run/{CF_FLUX_SCHNELL_MODEL}"
+    )
+    headers = {
+        "Authorization": f"Bearer {CF_API_TOKEN}",
         "Content-Type": "application/json",
     }
-
-    data_uris: list[str] = []
-    raw_files: list[tuple[str, bytes, str]] = []
-    for idx, att in enumerate(ref_attachments, start=1):
-        raw_bytes = await att.read()
-        mime = att.content_type if (att.content_type and att.content_type.startswith("image/")) else "image/png"
-        filename = att.filename or f"ref_{idx}.png"
-        raw_files.append((filename, raw_bytes, mime))
-        b64 = base64.b64encode(raw_bytes).decode("ascii")
-        data_uris.append(f"data:{mime};base64,{b64}")
+    payload = {
+        "prompt": final_prompt,
+        "steps": 4,
+    }
 
     timeout = aiohttp.ClientTimeout(total=90)
-    last_error = "Не удалось сгенерировать изображение."
-
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        if raw_files:
-            form = aiohttp.FormData()
-            form.add_field("model", image_model)
-            form.add_field("prompt", prompt)
-            for fname, fbytes, fmime in raw_files:
-                field_name = "image" if len(raw_files) == 1 else "image[]"
-                form.add_field(field_name, fbytes, filename=fname, content_type=fmime)
+        async with session.post(endpoint, headers=headers, json=payload) as resp:
+            if resp.status != 200:
+                err_txt = await resp.text()
+                raise RuntimeError(f"Cloudflare Workers AI HTTP {resp.status}: {err_txt[:220]}")
 
-            try:
-                async with session.post(
-                    f"{img_base_url}/images/edits",
-                    headers={**DEFAULT_HEADERS, "Authorization": f"Bearer {img_api_key}"},
-                    data=form,
-                ) as resp:
-                    if resp.status == 200:
-                        res_json = await resp.json()
-                        img_bytes = await extract_image_from_api_json(res_json)
-                        if img_bytes:
-                            return img_bytes, image_model
-                    else:
-                        err_txt = await resp.text()
-                        last_error = f"/images/edits HTTP {resp.status}: {err_txt[:180]}"
-            except Exception as e:
-                last_error = f"/images/edits exception: {e}"
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if content_type.startswith("image/"):
+                img_bytes = await resp.read()
+                return img_bytes, CF_FLUX_SCHNELL_MODEL
 
-        gen_payload: dict = {
-            "model": image_model,
-            "prompt": prompt,
-            "n": 1,
-        }
-        if data_uris:
-            gen_payload["image"] = data_uris[0]
-            gen_payload["images"] = data_uris
-            gen_payload["image_urls"] = data_uris
-            gen_payload["reference_images"] = data_uris
+            data = await resp.json()
+            if not data.get("success", True):
+                raise RuntimeError(f"Cloudflare Workers AI вернул ошибку: {str(data)[:220]}")
 
-        try:
-            async with session.post(
-                f"{img_base_url}/images/generations",
-                headers=auth_headers,
-                json=gen_payload,
-            ) as resp:
-                if resp.status == 200:
-                    res_json = await resp.json()
-                    img_bytes = await extract_image_from_api_json(res_json)
-                    if img_bytes:
-                        return img_bytes, image_model
-                    last_error = f"API вернул 200 без картинки: {str(res_json)[:180]}"
-                else:
-                    err_txt = await resp.text()
-                    last_error = f"/images/generations HTTP {resp.status}: {err_txt[:180]}"
-        except Exception as e:
-            last_error = f"/images/generations exception: {e}"
+            result = data.get("result") or data
+            b64_img = result.get("image") if isinstance(result, dict) else None
+            if not b64_img:
+                raise RuntimeError(f"Cloudflare Workers AI не вернул поле image: {str(data)[:220]}")
 
-    raise RuntimeError(last_error)
+            b64_clean = b64_img.split(",")[-1]
+            return base64.b64decode(b64_clean), CF_FLUX_SCHNELL_MODEL
 
 
 @tasks.loop(minutes=3)
@@ -482,14 +382,14 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
 
 # ==================== СЛЕШ-КОМАНДА /flux2 ====================
 
-@bot.tree.command(name="flux2", description="Сгенерировать изображение через FLUX")
+@bot.tree.command(name="flux2", description="Сгенерировать изображение через Cloudflare Workers AI")
 @app_commands.describe(
     prompt="Описание картинки (минимум 10 символов)",
     translate="Перевести промпт на английский перед генерацией (по умолчанию Да)",
     image1="Референс-изображение 1 (необязательно)",
     image2="Референс-изображение 2 (необязательно)",
     image3="Референс-изображение 3 (необязательно)",
-    model="Выбор модели генерации",
+    model="Выбор модели генерации (Cloudflare Workers AI)",
 )
 @app_commands.choices(
     translate=[
@@ -497,10 +397,10 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
         app_commands.Choice(name="Нет", value="no"),
     ],
     model=[
-        app_commands.Choice(name="flux-2-dev", value="flux-2-dev"),
-        app_commands.Choice(name="flux-2-klein-9b", value="flux-2-klein-9b"),
-        app_commands.Choice(name="flux-2-klein-4b", value="flux-2-klein-4b"),
-        app_commands.Choice(name="flux-1-schnell", value="flux-1-schnell"),
+        app_commands.Choice(
+            name="flux-1-schnell (Cloudflare Workers AI)",
+            value=CF_FLUX_SCHNELL_MODEL,
+        ),
     ],
 )
 async def flux2_command(
@@ -531,7 +431,6 @@ async def flux2_command(
                 return
             refs.append(att)
 
-    selected_model = model.value if model else DEFAULT_IMAGE_MODEL
     should_translate = (translate.value == "yes") if translate else True
 
     await interaction.response.defer(thinking=True)
@@ -542,8 +441,8 @@ async def flux2_command(
             if should_translate
             else clean_prompt
         )
-        image_bytes, used_model = await generate_flux2_image(final_prompt, refs, image_model=selected_model)
-        file = discord.File(fp=io.BytesIO(image_bytes), filename="flux_result.png")
+        image_bytes, used_model = await generate_cloudflare_flux_schnell(final_prompt, refs)
+        file = discord.File(fp=io.BytesIO(image_bytes), filename="flux_schnell.jpg")
 
         refs_info = f" | Референсов: {len(refs)}" if refs else ""
         short_orig = clean_prompt if len(clean_prompt) <= 220 else f"{clean_prompt[:217]}..."
@@ -554,7 +453,7 @@ async def flux2_command(
 
         await interaction.followup.send(content=caption, file=file)
     except (asyncio.TimeoutError, APITimeoutError):
-        await interaction.followup.send("⏳ Сервер генерации изображений не успел ответить по таймауту. Попробуй позже.")
+        await interaction.followup.send("⏳ Cloudflare Workers AI не успел ответить по таймауту. Попробуй позже.")
     except Exception as e:
         await interaction.followup.send(f"❌ Ошибка при генерации изображения: `{e}`")
 
@@ -584,12 +483,13 @@ async def debug_api(ctx: commands.Context):
         models_preview = ", ".join(models) if models else "не получены"
         if len(models_preview) > 1200:
             models_preview = models_preview[:1197] + "..."
+        cf_status = "настроен" if (CF_ACCOUNT_ID and CF_API_TOKEN) else "не задан"
         report = (
             "**Диагностика API с сервера хостинга:**\n"
             + "\n".join(diag)
             + f"\n\n**Активный URL:** `{url}`\n"
             + f"**Текстовая модель:** `{active_model}`\n"
-            + f"**Модель картинок:** `{DEFAULT_IMAGE_MODEL}`\n"
+            + f"**Модель картинок:** `{DEFAULT_IMAGE_MODEL}` (Cloudflare: `{cf_status}`)\n"
             + f"**Все доступные модели:** `{models_preview}`"
         )
         await ctx.reply(report, mention_author=False)
@@ -603,7 +503,7 @@ async def show_commands(ctx: commands.Context):
         "**Общение и генерация (для всех):**\n"
         f"• **Упоминание ({bot.user.mention} текст)** или **Reply** на сообщение бота — пообщаться с нейросетью (`{PREFERRED_MODEL}`).\n"
         "• **Личные сообщения (ЛС)** — пиши любой текст напрямую без упоминаний.\n"
-        "• **`/flux2 prompt:<текст> [translate:Да/Нет] [image1..3] [model]`** — сгенерировать картинку (минимум 10 символов, до 3 референсов).\n"
+        "• **`/flux2 prompt:<текст> [translate:Да/Нет] [image1..3] [model]`** — сгенерировать картинку через `flux-1-schnell` (Cloudflare Workers AI).\n"
         "• **`!commands`** — показать этот список команд.\n\n"
         "**Управление (только для создателя и админов):**\n"
         "• **`!clear`** — очистить память диалога бота в текущем канале.\n"
