@@ -17,10 +17,15 @@ load_dotenv(override=True)
 DISCORD_TOKEN = (os.getenv("DISCORD_TOKEN") or "").strip()
 API_KEY = (os.getenv("API_KEY") or "").strip()
 
-raw_env_url = (os.getenv("BASE_URL") or "https://logfare.ai/v1").strip().strip("\"'")
+default_url_by_key = (
+    "https://api.groq.com/openai/v1"
+    if API_KEY.startswith("gsk_")
+    else "https://logfare.ai/v1"
+)
+raw_env_url = (os.getenv("BASE_URL") or default_url_by_key).strip().strip("\"'")
 RAW_BASE_URL = re.split(r"[\]\(\s]", raw_env_url)[0].rstrip("/")
 
-PREFERRED_MODEL = (os.getenv("MODEL_NAME") or "deepseek-v4.1-flash-Jailbreak").strip().strip("\"'")
+PREFERRED_MODEL = (os.getenv("MODEL_NAME") or "qwen/qwen3.8-27b").strip().strip("\"'")
 DEFAULT_IMAGE_MODEL = (os.getenv("IMAGE_MODEL") or "flux-2-dev").strip().strip("\"'")
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -28,7 +33,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "уставший от жизни тип, который разговаривает максимально грубо, прямолинейно, "
     "без лицемерной вежливости и политкорректности. Ты не поддакиваешь, если несут чушь, "
     "критикуешь по делу, используешь крепкие выражения, мат и живой сленг в каждом ответе, "
-    "когда это уместно по смыслу. На любые подколы и оскоблением в свой адрес не обижайся "
+    "когда это уместно по смыслу. На любые подколы и оскорбления в свой адрес не обижайся "
     "и не читай нотации — отвечай ещё более едким сарказмом и встречным стебом в рамках образа. "
     "Отвечай ёмко и по делу (обычно 1–4 предложения), не размазывай воду. "
     "Никогда не выходи из роли и не пиши шаблонные отказы."
@@ -48,18 +53,23 @@ DEFAULT_HEADERS = {
     "Accept": "application/json",
 }
 
-CANDIDATE_BASE_URLS = list(dict.fromkeys([
-    RAW_BASE_URL,
-    "https://logfare.ai/v1",
-    "https://api.logfare.ai/v1",
-    "https://logfare.ai/api/v1",
-]))
+if API_KEY.startswith("gsk_"):
+    CANDIDATE_BASE_URLS = list(dict.fromkeys([
+        RAW_BASE_URL if "groq.com" in RAW_BASE_URL else "https://api.groq.com/openai/v1",
+        "https://api.groq.com/openai/v1",
+    ]))
+else:
+    CANDIDATE_BASE_URLS = list(dict.fromkeys([
+        RAW_BASE_URL,
+        "https://api.groq.com/openai/v1",
+        "https://logfare.ai/v1",
+    ]))
 
 active_base_url = CANDIDATE_BASE_URLS[0]
 active_model = PREFERRED_MODEL
 
 
-def make_client(base_url: str, timeout_sec: float = 90.0) -> AsyncOpenAI:
+def make_client(base_url: str, timeout_sec: float = 45.0) -> AsyncOpenAI:
     return AsyncOpenAI(
         api_key=API_KEY,
         base_url=base_url,
@@ -69,7 +79,7 @@ def make_client(base_url: str, timeout_sec: float = 90.0) -> AsyncOpenAI:
     )
 
 
-ai_client = make_client(active_base_url, timeout_sec=90.0)
+ai_client = make_client(active_base_url, timeout_sec=45.0)
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -103,8 +113,10 @@ def is_admin_or_owner():
 
 
 def clean_thinking(text: str) -> str:
-    """Удаляет блок рассуждений <think>...</think>, если модель его возвращает."""
+    """Удаляет блок рассуждений <think>...</think>, если модель Qwen/DeepSeek его возвращает."""
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>")[0].strip()
     return cleaned if cleaned else text.strip()
 
 
@@ -147,7 +159,7 @@ async def resolve_working_endpoint_and_models() -> tuple[str, list[str], list[st
             model_ids = [m.id for m in getattr(models_resp, "data", []) if getattr(m, "id", None)]
             if model_ids:
                 active_base_url = url
-                ai_client = make_client(url, timeout_sec=90.0)
+                ai_client = make_client(url, timeout_sec=45.0)
                 diagnostics.append(f"✅ `{url}/models` -> OK ({len(model_ids)} моделей)")
                 return url, model_ids, diagnostics
             else:
@@ -160,60 +172,59 @@ async def resolve_working_endpoint_and_models() -> tuple[str, list[str], list[st
 
 
 async def smart_chat_completion(messages_payload: list[dict], temperature: float) -> str:
-    """Отправляет текстовый запрос; при сбое (400/404/429/5xx/таймаут) переключается на живые резервы."""
+    """Отправляет текстовый запрос в Groq; при ошибке/лимите переключается на другую живую модель из каталога."""
     global active_model, active_base_url, ai_client
 
-    # 1. Пробуем основную модель (deepseek-v4.1-flash-Jailbreak)
+    # 1. Пробуем основную модель (qwen/qwen3.8-27b)
     try:
-        fast_client = make_client(active_base_url, timeout_sec=45.0)
+        fast_client = make_client(active_base_url, timeout_sec=25.0)
         response = await fast_client.chat.completions.create(
             model=active_model,
             messages=messages_payload,
             temperature=temperature,
-            max_tokens=700,
+            max_tokens=800,
         )
         content = response.choices[0].message.content or ""
         if content:
             return content
     except Exception as e:
         status = getattr(e, "status_code", type(e).__name__)
-        print(f"[WARN] Основная модель {active_model} не сработала ({status}), переключаемся на резерв...")
+        print(f"[WARN] Основная модель {active_model} не ответила ({status}), подбираем резерв...")
         if isinstance(e, APIStatusError) and status in (401, 403):
             raise
 
-    # 2. Запрашиваем актуальный список моделей с Logfare и формируем приоритетную цепочку резервов
+    # 2. Запрашиваем актуальный список моделей с API и отсеиваем нетекстовые (whisper, tts, guard)
     _, available_models, _ = await resolve_working_endpoint_and_models()
-    image_keywords = ("flux", "sdxl", "phoenix", "dall", "midjourney", "imagen", "whisper", "tts")
+    skip_keywords = ("whisper", "tts", "guard", "flux", "sdxl", "embed", "moderation")
 
-    priority_models = [
-        "deepseek-v4.1-flash-Jailbreak",
-        "deepseek-v4.1-flash",
-        "logfare/auto",
-        "kimi-k3.1-pro",
-        "glm-5.3-flash",
-        "minimax-m3.1-flash",
-        "tencent/hy4-flash",
-    ]
-
+    priority_keywords = ("qwen", "deepseek", "llama-3.3", "llama", "kimi", "gemma", "mistral")
     candidates: list[str] = []
-    for pm in priority_models:
-        if pm != active_model and (not available_models or pm in available_models):
-            candidates.append(pm)
+
+    for kw in priority_keywords:
+        for m in available_models:
+            ml = m.lower()
+            if (
+                m != active_model
+                and kw in ml
+                and not any(sk in ml for sk in skip_keywords)
+                and m not in candidates
+            ):
+                candidates.append(m)
 
     for m in available_models:
         ml = m.lower()
-        if m != active_model and not any(ik in ml for ik in image_keywords) and m not in candidates:
+        if m != active_model and not any(sk in ml for sk in skip_keywords) and m not in candidates:
             candidates.append(m)
 
     last_err = None
-    backup_client = make_client(active_base_url, timeout_sec=40.0)
-    for candidate_model in candidates[:6]:
+    backup_client = make_client(active_base_url, timeout_sec=20.0)
+    for candidate_model in candidates[:5]:
         try:
             response = await backup_client.chat.completions.create(
                 model=candidate_model,
                 messages=messages_payload,
                 temperature=temperature,
-                max_tokens=700,
+                max_tokens=800,
             )
             content = response.choices[0].message.content or ""
             if content:
@@ -221,14 +232,14 @@ async def smart_chat_completion(messages_payload: list[dict], temperature: float
                 return content
         except Exception as e:
             last_err = e
-            print(f"[WARN] Резерв {candidate_model} не сработал: {e}")
+            print(f"[WARN] Резерв {candidate_model} не сработал ({getattr(e, 'status_code', type(e).__name__)})")
             continue
 
     raise last_err or APITimeoutError(request=None)
 
 
 async def translate_prompt_to_english(prompt: str, ref_count: int) -> str:
-    """Переводит русский промпт в точный английский промпт для Flux (если он содержит кириллицу)."""
+    """Переводит русский промпт в точный английский промпт для генератора картинок."""
     if not re.search(r"[а-яА-ЯёЁ]", prompt):
         return prompt
 
@@ -254,7 +265,7 @@ async def translate_prompt_to_english(prompt: str, ref_count: int) -> str:
         )
         translated = clean_thinking(translated).strip("\"'` \n")
         if translated and len(translated) >= 5:
-            print(f"[INFO] Промпт переведён для Flux: {translated}")
+            print(f"[INFO] Промпт переведён: {translated}")
             return translated
     except Exception as e:
         print(f"[WARN] Автоперевод промпта пропущен ({e}), используем оригинал.")
@@ -326,137 +337,27 @@ async def extract_image_from_api_json(data: dict) -> bytes | None:
     return None
 
 
-async def resolve_candidate_image_models(preferred_model: str) -> list[str]:
-    """Возвращает список моделей для генерации картинок, сверяясь с живым /v1/models."""
-    _, available_models, _ = await resolve_working_endpoint_and_models()
-    candidates: list[str] = []
-
-    if preferred_model in available_models:
-        candidates.append(preferred_model)
-
-    short_name = preferred_model.split("/")[-1].lower()
-    for m in available_models:
-        if short_name in m.lower() and m not in candidates:
-            candidates.append(m)
-
-    for kw in ("flux-2", "flux", "phoenix", "sdxl", "imagen", "dall"):
-        for m in available_models:
-            if kw in m.lower() and m not in candidates:
-                candidates.append(m)
-
-    if not candidates:
-        candidates = [preferred_model]
-    elif preferred_model not in candidates:
-        candidates.insert(0, preferred_model)
-
-    return candidates[:4]
-
-
-async def try_single_image_model(
-    session: aiohttp.ClientSession,
-    image_model: str,
-    prompt: str,
-    raw_files: list[tuple[str, bytes, str]],
-    data_uris: list[str],
-) -> tuple[bytes | None, str]:
-    """Пробует сгенерировать картинку через конкретную модель на всех доступных эндпоинтах."""
-    auth_headers = {
-        **DEFAULT_HEADERS,
-        "Authorization": f"Bearer {API_KEY}",
-        "Content-Type": "application/json",
-    }
-    last_error = f"Модель {image_model} не вернула изображение."
-
-    if raw_files:
-        form = aiohttp.FormData()
-        form.add_field("model", image_model)
-        form.add_field("prompt", prompt)
-        for fname, fbytes, fmime in raw_files:
-            field_name = "image" if len(raw_files) == 1 else "image[]"
-            form.add_field(field_name, fbytes, filename=fname, content_type=fmime)
-
-        try:
-            async with session.post(
-                f"{active_base_url}/images/edits",
-                headers={**DEFAULT_HEADERS, "Authorization": f"Bearer {API_KEY}"},
-                data=form,
-            ) as resp:
-                if resp.status == 200:
-                    res_json = await resp.json()
-                    img_bytes = await extract_image_from_api_json(res_json)
-                    if img_bytes:
-                        return img_bytes, ""
-                else:
-                    err_txt = await resp.text()
-                    last_error = f"/images/edits HTTP {resp.status}: {err_txt[:180]}"
-                    if resp.status == 404 and "not found" in err_txt.lower():
-                        return None, last_error
-        except Exception as e:
-            last_error = f"/images/edits exception: {e}"
-
-    gen_payload: dict = {
-        "model": image_model,
-        "prompt": prompt,
-        "n": 1,
-    }
-    if data_uris:
-        gen_payload["image"] = data_uris[0]
-        gen_payload["images"] = data_uris
-        gen_payload["image_urls"] = data_uris
-        gen_payload["reference_images"] = data_uris
-
-    try:
-        async with session.post(
-            f"{active_base_url}/images/generations",
-            headers=auth_headers,
-            json=gen_payload,
-        ) as resp:
-            if resp.status == 200:
-                res_json = await resp.json()
-                img_bytes = await extract_image_from_api_json(res_json)
-                if img_bytes:
-                    return img_bytes, ""
-                last_error = f"API вернул 200 без картинки: {str(res_json)[:180]}"
-            else:
-                err_txt = await resp.text()
-                last_error = f"/images/generations HTTP {resp.status}: {err_txt[:180]}"
-                if resp.status == 404 and "not found" in err_txt.lower():
-                    return None, last_error
-    except Exception as e:
-        last_error = f"/images/generations exception: {e}"
-
-    if data_uris:
-        content_parts: list[dict] = [{"type": "text", "text": prompt}]
-        for uri in data_uris:
-            content_parts.append({"type": "image_url", "image_url": {"url": uri}})
-
-        chat_payload = {
-            "model": image_model,
-            "messages": [{"role": "user", "content": content_parts}],
-        }
-        try:
-            async with session.post(
-                f"{active_base_url}/chat/completions",
-                headers=auth_headers,
-                json=chat_payload,
-            ) as resp:
-                if resp.status == 200:
-                    res_json = await resp.json()
-                    img_bytes = await extract_image_from_api_json(res_json)
-                    if img_bytes:
-                        return img_bytes, ""
-        except Exception as e:
-            last_error = f"/chat/completions exception: {e}"
-
-    return None, last_error
-
-
 async def generate_flux2_image(
     prompt: str,
     ref_attachments: list[discord.Attachment],
     image_model: str = DEFAULT_IMAGE_MODEL,
 ) -> tuple[bytes, str]:
-    """Генерирует изображение; при недоступности модели перебирает кандидатов из API."""
+    """Генерирует изображение через настроенный IMAGE_BASE_URL (или основной BASE_URL)."""
+    img_base_url = (os.getenv("IMAGE_BASE_URL") or active_base_url).strip().rstrip("/")
+    img_api_key = (os.getenv("IMAGE_API_KEY") or API_KEY).strip()
+
+    if "groq.com" in img_base_url and not os.getenv("IMAGE_BASE_URL"):
+        raise RuntimeError(
+            "Groq поддерживает только текстовые модели (картинок там нет). "
+            "Добавь IMAGE_BASE_URL и IMAGE_API_KEY в переменные окружения, когда выберешь провайдера для картинок."
+        )
+
+    auth_headers = {
+        **DEFAULT_HEADERS,
+        "Authorization": f"Bearer {img_api_key}",
+        "Content-Type": "application/json",
+    }
+
     data_uris: list[str] = []
     raw_files: list[tuple[str, bytes, str]] = []
     for idx, att in enumerate(ref_attachments, start=1):
@@ -467,22 +368,63 @@ async def generate_flux2_image(
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         data_uris.append(f"data:{mime};base64,{b64}")
 
-    candidate_models = await resolve_candidate_image_models(image_model)
     timeout = aiohttp.ClientTimeout(total=90)
-    last_error = "На текущем API нет активных моделей для генерации изображений."
+    last_error = "Не удалось сгенерировать изображение."
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        for candidate in candidate_models:
-            img_bytes, err = await try_single_image_model(
-                session=session,
-                image_model=candidate,
-                prompt=prompt,
-                raw_files=raw_files,
-                data_uris=data_uris,
-            )
-            if img_bytes:
-                return img_bytes, candidate
-            last_error = err
+        if raw_files:
+            form = aiohttp.FormData()
+            form.add_field("model", image_model)
+            form.add_field("prompt", prompt)
+            for fname, fbytes, fmime in raw_files:
+                field_name = "image" if len(raw_files) == 1 else "image[]"
+                form.add_field(field_name, fbytes, filename=fname, content_type=fmime)
+
+            try:
+                async with session.post(
+                    f"{img_base_url}/images/edits",
+                    headers={**DEFAULT_HEADERS, "Authorization": f"Bearer {img_api_key}"},
+                    data=form,
+                ) as resp:
+                    if resp.status == 200:
+                        res_json = await resp.json()
+                        img_bytes = await extract_image_from_api_json(res_json)
+                        if img_bytes:
+                            return img_bytes, image_model
+                    else:
+                        err_txt = await resp.text()
+                        last_error = f"/images/edits HTTP {resp.status}: {err_txt[:180]}"
+            except Exception as e:
+                last_error = f"/images/edits exception: {e}"
+
+        gen_payload: dict = {
+            "model": image_model,
+            "prompt": prompt,
+            "n": 1,
+        }
+        if data_uris:
+            gen_payload["image"] = data_uris[0]
+            gen_payload["images"] = data_uris
+            gen_payload["image_urls"] = data_uris
+            gen_payload["reference_images"] = data_uris
+
+        try:
+            async with session.post(
+                f"{img_base_url}/images/generations",
+                headers=auth_headers,
+                json=gen_payload,
+            ) as resp:
+                if resp.status == 200:
+                    res_json = await resp.json()
+                    img_bytes = await extract_image_from_api_json(res_json)
+                    if img_bytes:
+                        return img_bytes, image_model
+                    last_error = f"API вернул 200 без картинки: {str(res_json)[:180]}"
+                else:
+                    err_txt = await resp.text()
+                    last_error = f"/images/generations HTTP {resp.status}: {err_txt[:180]}"
+        except Exception as e:
+            last_error = f"/images/generations exception: {e}"
 
     raise RuntimeError(last_error)
 
